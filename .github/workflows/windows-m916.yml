@@ -1,0 +1,128 @@
+name: Windows M916 Bridge
+
+# Builds the Windows Bridge for the Redragon King M916 Pro 4K from this
+# fork, with @openmouse/protocol taken from the bundled local fork instead
+# of the published v0.66.0, which does not contain the M916 driver.
+#
+# Layout expected at the repo root (this is what
+# bridge-m916-windows-build.zip extracts to):
+#   .                        Bridge fork source (this repo, branch redragon-m916-pro-4k)
+#   protocol/                mouse-protocol fork source (branch redragon-m916-pro-4k)
+#
+# Manual run only. No signing (no certificate secrets). Do not trigger on
+# push to main. Do not edit gpui-build.yml, ci.yml or release.yml for this.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-m916-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in sync with gpui-build.yml.
+  NATIVE_HID_NODE_VERSION: v24.18.1
+
+jobs:
+  windows-m916:
+    name: Windows x64 ZIP and installer (M916)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gpui-windows-m916
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Build bundled protocol fork
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path protocol/package.json)) { throw 'protocol/ is missing: the build zip must contain the mouse-protocol fork under protocol/' }
+          Set-Location protocol
+          npm ci
+          npm run build
+          foreach ($path in @('dist/drivers/redragon/m916-pro-3554-hid.js', 'dist/drivers/redragon/m916-pro-hid.js', 'dist/drivers/registry.js')) {
+            if (-not (Test-Path $path)) { throw "Bundled protocol is missing $path" }
+          }
+          Write-Host "Bundled protocol built; M916 driver present."
+
+      - name: Point native-hid at bundled protocol
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node --input-type=module -e @'
+          import fs from "node:fs";
+          const path = "native-hid/package.json";
+          const pkg = JSON.parse(fs.readFileSync(path, "utf8"));
+          if (pkg.dependencies["@openmouse/protocol"] === "file:../protocol") process.exit(0);
+          pkg.dependencies["@openmouse/protocol"] = "file:../protocol";
+          fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n");
+          '@
+          # npm install, not npm ci: the lockfile pins the published
+          # v0.66.0 protocol, and the file: dependency replaces it.
+          npm install --prefix native-hid --omit=dev
+          foreach ($path in @('native-hid/node_modules/@openmouse/protocol/dist/drivers/redragon/m916-pro-3554-hid.js', 'native-hid/node_modules/@openmouse/protocol/dist/drivers/registry.js')) {
+            if (-not (Test-Path $path)) { throw "native-hid is missing $path" }
+          }
+
+      - name: Native-hid tests
+        shell: pwsh
+        run: npm test --prefix native-hid
+
+      - run: cargo build --release --locked
+
+      - name: Prepare native-hid (deps + bundled Node.js runtime)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem native-hid/node_modules/node-hid/prebuilds -Directory |
+            Where-Object { $_.Name -ne 'HID-win32-x64' } |
+            Remove-Item -Recurse -Force
+          Invoke-WebRequest -Uri "https://nodejs.org/dist/$env:NATIVE_HID_NODE_VERSION/node-$env:NATIVE_HID_NODE_VERSION-win-x64.zip" -OutFile node.zip
+          Expand-Archive node.zip -DestinationPath node-extracted
+          New-Item -ItemType Directory -Force -Path native-hid/node | Out-Null
+          Copy-Item "node-extracted/node-$env:NATIVE_HID_NODE_VERSION-win-x64/node.exe" native-hid/node/node.exe
+
+      - name: Package and verify ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'bridge-windows-package'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/openmouse-bridge.exe, README.md $stage
+          Copy-Item assets/fonts/DM-Sans-OFL.txt $stage
+          Copy-Item native-hid $stage -Recurse
+          Compress-Archive -Path "$stage/*" -DestinationPath OpenMouse-Bridge-windows-x64.zip
+          $verify = Join-Path $env:RUNNER_TEMP 'bridge-windows-verify'
+          Expand-Archive OpenMouse-Bridge-windows-x64.zip -DestinationPath $verify
+          foreach ($path in @('openmouse-bridge.exe', 'native-hid/node/node.exe', 'native-hid/src/apply.mjs', 'DM-Sans-OFL.txt', 'native-hid/node_modules/@openmouse/protocol/dist/drivers/redragon/m916-pro-3554-hid.js')) {
+            if (-not (Test-Path (Join-Path $verify $path))) { throw "Missing from ZIP: $path" }
+          }
+          (Get-FileHash OpenMouse-Bridge-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + '  OpenMouse-Bridge-windows-x64.zip' | Set-Content OpenMouse-Bridge-windows-x64.zip.sha256
+
+      - name: Build and smoke test Windows installer
+        shell: pwsh
+        run: ./packaging/windows/build-installer.ps1 -Stage (Join-Path $env:RUNNER_TEMP 'bridge-windows-package') -OutputDirectory .
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bridge-windows-m916
+          path: |
+            OpenMouse-Bridge-windows-x64.zip
+            OpenMouse-Bridge-windows-x64.zip.sha256
+            OpenMouse-Bridge-windows-x64-setup.exe
+            OpenMouse-Bridge-windows-x64-setup.exe.sha256
+          if-no-files-found: error
