@@ -1,0 +1,521 @@
+import type { MouseLighting, MouseStatus } from "../mouse-types.ts";
+import { VENDOR_ID } from "../vendors.ts";
+import { openRazerDevice } from "./hid-open.ts";
+import {
+  RAZER_BUTTON_CONTROL_LABEL,
+  VIPER_MINI_BUTTON_CONTROLS,
+  VIPER_MINI_BUTTON_MAPPINGS,
+  RAZER_READ,
+  RAZER_REPORT_ID,
+  RAZER_STATUS,
+  RAZER_TRANSACTION_ID_1F,
+  RAZER_TRANSACTION_ID_3F,
+  RazerProtocolError,
+  decodeDpi,
+  decodeFirmwareVersion,
+  decodeLegacyPollingRate,
+  decodeRazerResponse,
+  decodeSerial,
+  encodeRazerRequest,
+  isRazerGetter,
+  razerDecodeButtonMapping,
+  razerDecodeKeyboardMapping,
+  razerKeyLabel,
+  razerReadButtonMappingCommand,
+  razerSetButtonMappingCommand,
+  razerSetKeyboardMappingCommand,
+  razerSetDpiCommand,
+  razerSetExtendedEffectCommand,
+  razerSetLegacyPollingCommand,
+  type RazerButtonControl,
+  type RazerButtonMapping,
+  type RazerCommand,
+  type RazerExtendedEffect,
+  type RazerKeyAction,
+  type RazerReactiveSpeed,
+} from "@openmouse/protocol/razer";
+
+export const VIPER_MINI_PRODUCT_ID = 0x008a;
+
+/**
+ * Transaction id used by openrazer's legacy group (Viper / Viper Ultimate);
+ * kept separate from `0x1f`, verified on the newer Viper V3 Pro firmware.
+ */
+export const VIPER_MINI_TRANSACTION_ID = 0xff;
+
+/**
+ * Class `0x02` is the exception to this model's legacy ids: its button-mapping
+ * commands only answer on `0x1f`, the id the Viper V3 Pro family uses.
+ *
+ * Verified on a Viper Mini on firmware v1.3. Reading the back button answered
+ * `01 01 04` (mouse button 4) under `0x1f`, and writing `0c 01 01` (Hypershift)
+ * to the DPI button plus keyboard actions to the side buttons under the same id
+ * changed what the hardware physically sent — confirmed with `wev`, not by
+ * read-back alone. Unlike the V3 Pro, whose class `0x02` write silently no-ops
+ * on `0x1f` and needs `RAZER_BUTTON_TRANSACTION_ID`, this firmware persists the
+ * write on `0x1f`, which is what this client sends every command with.
+ */
+export const VIPER_MINI_KEYMAP_TRANSACTION_ID = RAZER_TRANSACTION_ID_1F;
+
+// Openrazer reads DPI with the no-store byte and writes with the storage byte.
+export const VIPER_MINI_DPI_READ: RazerCommand = {
+  commandClass: 0x04,
+  commandId: 0x85,
+  dataSize: 0x07,
+  args: [0x00],
+};
+
+// Wired-only, so the legacy polling command (a divisor of 1000) covers every rate.
+const RATES_WIRED: readonly number[] = [125, 500, 1000];
+const DPI_MIN = 100;
+const DPI_MAX = 8500;
+const RESPONSE_DELAY_MS = 100;
+const RESPONSE_ATTEMPTS = 6;
+// A stale reply has to be read out of the buffer before the right one arrives,
+// so each exchange gets this many sends before it gives up.
+const SEND_ATTEMPTS = 3;
+
+const VIPER_MINI_LIGHTING_ZONE = "Logo";
+
+const VIPER_MINI_EFFECT_MODES = [
+  "Off",
+  "Spectrum",
+  "Static",
+  "Reactive",
+  "Breathing random",
+  "Breathing single",
+  "Breathing dual",
+] as const satisfies readonly MouseLighting["modes"][number][];
+
+const VIPER_MINI_COLOR_MODES = ["Static", "Reactive", "Breathing single", "Breathing dual"] as const satisfies readonly MouseLighting["modes"][number][];
+const VIPER_MINI_DUAL_COLOR_MODES = ["Breathing dual"] as const satisfies readonly MouseLighting["modes"][number][];
+const VIPER_MINI_REACTIVE_MODES = ["Reactive"] as const satisfies readonly MouseLighting["modes"][number][];
+const VIPER_MINI_REACTIVE_SPEEDS = [1, 2, 3, 4] as const;
+
+/**
+ * Razer's lighting writes answer on the legacy 0x3f transaction id, unlike this
+ * mouse's DPI and polling reads, which verified 0xff. A mismatch is silent: the
+ * mouse never replies and the write times out.
+ */
+export const VIPER_MINI_EFFECT_TRANSACTION_ID = RAZER_TRANSACTION_ID_3F;
+
+/**
+ * Razer exposes its control channel on the interface whose only collection is
+ * Generic Desktop Mouse. Every other interface either belongs to a different
+ * function or is a protected collection the browser will not talk to.
+ */
+function isControlInterface(device: HIDDevice): boolean {
+  const [collection, ...rest] = device.collections;
+  return rest.length === 0 && collection?.usagePage === 0x01 && collection?.usage === 0x02;
+}
+
+/**
+ * Razer's extended effect list is a superset of Synapse's modes; only the
+ * single-colour breathing mode maps to a different id (a colour tuple of zeroes
+ * instead of its own id).
+ */
+export function viperMiniLightingEffect(
+  lighting: Pick<MouseLighting, "mode">,
+): RazerExtendedEffect | null {
+  switch (lighting.mode) {
+    case "Off":
+      return "off";
+    case "Spectrum":
+      return "spectrum";
+    case "Static":
+      return "static";
+    case "Reactive":
+      return "reactive";
+    case "Breathing random":
+      return "breathing-random";
+    case "Breathing single":
+      return "breathing-single";
+    case "Breathing dual":
+      return "breathing-dual";
+    default:
+      return null;
+  }
+}
+
+export class RazerViperMiniHidClient {
+  private queue: Promise<unknown> = Promise.resolve();
+  private readonly staticReads = new Map<string, Promise<Uint8Array | null>>();
+
+  /**
+   * Razer exposes no way to read the current effect back, so the driver keeps
+   * the last value it wrote here, mirroring how Synapse's settings window
+   * starts from whatever it last applied rather than from the device.
+   */
+  private lighting: MouseLighting | null = null;
+
+  /**
+   * Button mappings as last read or written. Read once per connection rather
+   * than on every status poll, the same way the Viper V3 Pro client caches
+   * them, and refreshed from each write it confirms.
+   */
+  private buttonMappings: Record<string, string> | null = null;
+  private buttonMappingsKnown = false;
+
+  readonly device: HIDDevice;
+
+  constructor(device: HIDDevice) {
+    this.device = device;
+  }
+
+  static isSupported(device: HIDDevice): boolean {
+    return device.vendorId === VENDOR_ID.razer
+      && device.productId === VIPER_MINI_PRODUCT_ID
+      && isControlInterface(device);
+  }
+
+  async open(): Promise<void> {
+    // On Linux "Failed to open the device" means the hidraw node for 1532:008a
+    // is root-owned or the razermouse kernel driver claimed the interface.
+    // Fix: udev rule granting plugdev access to that vendor/product, then
+    // `sudo rmmod razermouse`. On macOS the same message means the browser
+    // lacks Input Monitoring permission — see `openRazerDevice`.
+    await openRazerDevice(this.device);
+  }
+
+  async close(): Promise<void> {
+    this.staticReads.clear();
+    this.buttonMappings = null;
+    this.buttonMappingsKnown = false;
+    if (this.device.opened) await this.device.close();
+  }
+
+  displayName(): string {
+    return this.device.productName || "Razer Viper Mini";
+  }
+
+  isWireless(): boolean {
+    return false;
+  }
+
+  maxDpi(): number {
+    return DPI_MAX;
+  }
+
+  getSupportedPollingRates(): number[] {
+    return [...RATES_WIRED];
+  }
+
+  /** Every whole value, because the control validates entries against this list. */
+  getDpiOptions(): number[] {
+    const options: number[] = [];
+    for (let dpi = DPI_MIN; dpi <= this.maxDpi(); dpi += 1) options.push(dpi);
+    return options;
+  }
+
+  async readStatus(): Promise<MouseStatus> {
+    await this.open();
+    const firmware = await this.once("firmware", () => this.request(RAZER_READ.firmware));
+    if (!firmware) throw new Error("The mouse did not report a firmware version.");
+    const serial = await this.once("serial", () => this.request(RAZER_READ.serial).catch(() => null));
+    const dpi = decodeDpi(await this.request(VIPER_MINI_DPI_READ));
+    const pollingRateHz = decodeLegacyPollingRate(await this.request(RAZER_READ.pollingRate));
+    const buttonMappings = await this.currentButtonMappings();
+    return {
+      brand: "Razer",
+      name: this.displayName(),
+      ui: {
+        family: "razer",
+        settingsReady: true,
+        valuesVerified: true,
+        hideUnsupportedPollingRates: true,
+        // No lift-off or sensor-processing command is confirmed, so neither
+        // control is offered rather than offered and left inert.
+        hideProcessingCard: true,
+        defaultDisplayName: "Viper Mini",
+      },
+      // Wired-only model: openrazer exposes no battery attribute, so neither
+      // the level nor the charging query is sent.
+      batteryPercent: null,
+      batteryState: "Unknown",
+      dpi: dpi.x,
+      dpiY: dpi.y,
+      supportsSeparateDpiAxes: true,
+      pollingRateHz,
+      supportedPollingRates: this.getSupportedPollingRates(),
+      activeProfile: null,
+      connectionType: "Wired",
+      connectionDetail: "Wired USB",
+      unitId: serial ? decodeSerial(serial) : null,
+      razerButtonMappings: buttonMappings ?? undefined,
+      // Hypershift is included here and only here — see VIPER_MINI_BUTTON_MAPPINGS.
+      razerButtonOptions: [...VIPER_MINI_BUTTON_MAPPINGS],
+      liftOffDistance: null,
+      supportedLiftOffDistances: [],
+      lighting: this.lightingFromCache(),
+      firmware: [`Mouse ${decodeFirmwareVersion(firmware)}`],
+    };
+  }
+
+  async setDpi(dpi: number, dpiY: number = dpi): Promise<number> {
+    const ceiling = this.maxDpi();
+    for (const value of [dpi, dpiY]) {
+      if (!Number.isInteger(value) || value < DPI_MIN || value > ceiling) {
+        throw new Error(`DPI must be a whole number between ${DPI_MIN} and ${ceiling.toLocaleString("en-US")}.`);
+      }
+    }
+    await this.request(razerSetDpiCommand(dpi, dpiY));
+    const confirmed = decodeDpi(await this.request(VIPER_MINI_DPI_READ));
+    if (confirmed.x !== dpi || confirmed.y !== dpiY) {
+      throw new Error(`The mouse kept ${confirmed.x.toLocaleString("en-US")} DPI instead of ${dpi.toLocaleString("en-US")}.`);
+    }
+    return confirmed.x;
+  }
+
+  async setPollingRate(pollingRateHz: number): Promise<number> {
+    if (!this.getSupportedPollingRates().includes(pollingRateHz)) {
+      throw new Error(`This mouse does not support ${pollingRateHz.toLocaleString("en-US")} Hz on this connection.`);
+    }
+    await this.request(razerSetLegacyPollingCommand(pollingRateHz));
+    const confirmed = decodeLegacyPollingRate(await this.request(RAZER_READ.pollingRate));
+    if (confirmed !== pollingRateHz) {
+      throw new Error(`The mouse kept ${confirmed.toLocaleString("en-US")} Hz instead of ${pollingRateHz.toLocaleString("en-US")} Hz.`);
+    }
+    return confirmed;
+  }
+
+  /**
+   * Every control's current mapping, keyed by control name. Null when the class
+   * refuses every read, so the Buttons card is hidden outright rather than
+   * rendered empty.
+   *
+   * The bottom button is included: this firmware keeps a keyboard action in it
+   * (`02 02 00 73`, F24) rather than the sensitivity toggle the V3 Pro uses, so
+   * it behaves like any other cross-assignable control here.
+   */
+  async readButtonMappings(): Promise<Record<string, string> | null> {
+    return (await this.probeButtonMappings()).mappings;
+  }
+
+  private async probeButtonMappings(): Promise<{ mappings: Record<string, string> | null; complete: boolean }> {
+    const mappings: Record<string, string> = {};
+    let complete = true;
+    await Promise.all(
+      VIPER_MINI_BUTTON_CONTROLS.map(async (control) => {
+        const reply = await this.request(razerReadButtonMappingCommand(control), VIPER_MINI_KEYMAP_TRANSACTION_ID).catch((error: unknown) => {
+          if (!(error instanceof RazerProtocolError && error.status === RAZER_STATUS.unsupported)) complete = false;
+          return null;
+        });
+        if (!reply) return;
+        const mapping = razerDecodeButtonMapping(reply);
+        if (mapping) {
+          mappings[control] = mapping;
+          return;
+        }
+        // A key assignment encodes as type 0x02, which the mouse-action
+        // decoder reports as unknown. Reading it here keeps the row in the
+        // panel instead of silently dropping the control from the card.
+        const key = razerDecodeKeyboardMapping(reply);
+        if (key) mappings[control] = razerKeyLabel(key);
+      }),
+    );
+    return { mappings: Object.keys(mappings).length > 0 ? mappings : null, complete };
+  }
+
+  /** Probes once, then trusts what `setButtonMapping` leaves behind. */
+  private async currentButtonMappings(): Promise<Record<string, string> | null> {
+    if (!this.buttonMappingsKnown) {
+      const { mappings, complete } = await this.probeButtonMappings();
+      this.buttonMappings = mappings;
+      this.buttonMappingsKnown = complete;
+    }
+    return this.buttonMappings;
+  }
+
+  /**
+   * Sets one control's mapping and confirms it by reading the same control back.
+   * The confirmation is the point: on this firmware a write is stored whatever
+   * it contains, so a status-only check would happily ship a mapping the buttons
+   * do not follow.
+   */
+  async setButtonMapping(control: RazerButtonControl, mapping: RazerButtonMapping): Promise<RazerButtonMapping> {
+    // The command object carries the V3 Pro's transaction id, but this client
+    // passes its own to every exchange and that one wins on the wire.
+    const known = this.buttonMappingsKnown;
+    this.buttonMappingsKnown = false;
+    await this.request(razerSetButtonMappingCommand(control, mapping), VIPER_MINI_KEYMAP_TRANSACTION_ID);
+    const reply = await this.request(razerReadButtonMappingCommand(control), VIPER_MINI_KEYMAP_TRANSACTION_ID);
+    const confirmed = razerDecodeButtonMapping(reply);
+    if (confirmed !== mapping) {
+      throw new Error(
+        `The mouse kept ${confirmed ?? "an unrecognised mapping"} for ${RAZER_BUTTON_CONTROL_LABEL[control]} instead of ${mapping}.`,
+      );
+    }
+    if (known) {
+      this.buttonMappings = { ...this.buttonMappings, [control]: confirmed };
+      this.buttonMappingsKnown = true;
+    }
+    return confirmed;
+  }
+
+  /**
+   * Assigns a keyboard key to a control and confirms it by read-back, the same
+   * way `setButtonMapping` does — the firmware stores any bytes it is handed, so
+   * only a read that shows the key back proves the assignment took.
+   *
+   * Returns the label the panel shows for the assignment (`Ctrl+F13`).
+   */
+  async setKeyboardMapping(control: RazerButtonControl, key: RazerKeyAction): Promise<string> {
+    const known = this.buttonMappingsKnown;
+    this.buttonMappingsKnown = false;
+    await this.request(razerSetKeyboardMappingCommand(control, key), VIPER_MINI_KEYMAP_TRANSACTION_ID);
+    const reply = await this.request(razerReadButtonMappingCommand(control), VIPER_MINI_KEYMAP_TRANSACTION_ID);
+    const confirmed = razerDecodeKeyboardMapping(reply);
+    const label = razerKeyLabel(key);
+    if (!confirmed || confirmed.mods !== key.mods || confirmed.usage !== key.usage) {
+      throw new Error(
+        `The mouse kept ${confirmed ? razerKeyLabel(confirmed) : "a mouse action"} for ${RAZER_BUTTON_CONTROL_LABEL[control]} instead of ${label}.`,
+      );
+    }
+    if (known) {
+      this.buttonMappings = { ...this.buttonMappings, [control]: label };
+      this.buttonMappingsKnown = true;
+    }
+    return label;
+  }
+
+  /**
+   * Writes a lighting zone. The effect commands have no read back, so unlike
+   * DPI and polling there is nothing to confirm against; the value written is
+   * cached and returned as the current state.
+   */
+  async setLighting(lighting: MouseLighting): Promise<MouseLighting> {
+    await this.open();
+    if (lighting.zone !== VIPER_MINI_LIGHTING_ZONE) {
+      throw new Error(`This mouse has no "${lighting.zone}" lighting zone.`);
+    }
+    const effect = viperMiniLightingEffect(lighting);
+    if (!effect) throw new Error("Pick an effect first.");
+    if (lighting.speed !== null && !VIPER_MINI_REACTIVE_SPEEDS.some((speed) => speed === lighting.speed)) {
+      throw new Error(`Unknown reactive speed ${lighting.speed}.`);
+    }
+    const options: { color?: string; color2?: string; speed?: RazerReactiveSpeed } = {};
+    if (lighting.color !== null) options.color = lighting.color;
+    if (lighting.color2 !== null) options.color2 = lighting.color2;
+    if (lighting.speed !== null) options.speed = lighting.speed as RazerReactiveSpeed;
+    await this.request(razerSetExtendedEffectCommand(effect, options), VIPER_MINI_EFFECT_TRANSACTION_ID, true);
+    this.lighting = { ...lighting };
+    return this.lighting;
+  }
+
+  private lightingFromCache(): MouseLighting {
+    this.lighting ??= {
+      zone: VIPER_MINI_LIGHTING_ZONE,
+      modes: VIPER_MINI_EFFECT_MODES,
+      mode: null,
+      color: null,
+      color2: null,
+      colorModes: VIPER_MINI_COLOR_MODES,
+      dualColorModes: VIPER_MINI_DUAL_COLOR_MODES,
+      reactiveModes: VIPER_MINI_REACTIVE_MODES,
+      speeds: VIPER_MINI_REACTIVE_SPEEDS,
+      speed: null,
+      writeOnly: true,
+    };
+    return this.lighting;
+  }
+
+  private once(key: string, read: () => Promise<Uint8Array | null>): Promise<Uint8Array | null> {
+    const pending = this.staticReads.get(key);
+    if (pending) return pending;
+    const started = read();
+    this.staticReads.set(key, started);
+    started.catch(() => this.staticReads.delete(key));
+    return started;
+  }
+
+  private async request(
+    command: RazerCommand,
+    transactionId: number = VIPER_MINI_TRANSACTION_ID,
+    requireAck = false,
+  ): Promise<Uint8Array> {
+    const run = this.queue.then(
+      () => this.exchange(command, transactionId, requireAck),
+      () => this.exchange(command, transactionId, requireAck),
+    );
+    this.queue = run.catch(() => undefined);
+    return await run;
+  }
+
+  /**
+   * One send, then reads until the reply for that command arrives.
+   *
+   * A stale reply is retried by sending again rather than thrown: this firmware
+   * leaves the answer to an earlier, timed-out exchange in the buffer, and a
+   * read that arrives after it belongs to the next command. Observed on a Viper
+   * Mini where a polling-rate write was answered with a `0x05`/`0x81` profile
+   * reply left over from a read the app had already given up on, reporting
+   * "Class 0x00 command 0x05 was answered by a different command" and failing a
+   * write that had in fact landed.
+   */
+  private async exchange(command: RazerCommand, transactionId: number, requireAck: boolean): Promise<Uint8Array> {
+    await this.open();
+    const request = encodeRazerRequest(command, transactionId);
+    const getter = isRazerGetter(command);
+    // A getter can be asked again for free; a setter cannot, because a second
+    // send could apply the write twice.
+    const sends = getter ? SEND_ATTEMPTS : 1;
+    for (let attempt = 0; attempt < sends; attempt += 1) {
+      await this.device.sendFeatureReport(RAZER_REPORT_ID, request);
+      const reply = await this.awaitReply(command);
+      if (reply) return reply;
+      // A lost acknowledgement is not a failed write: every setter on this
+      // client confirms through a read of its own afterwards, so the ack is
+      // never what proves it. Reporting the lost ack here is what turned a
+      // stored button mapping into "Class 0x02 command 0x0c was answered by a
+      // different command".
+      if (!getter) {
+        if (requireAck) throw new Error("The mouse did not confirm the change. Try again.");
+        return new Uint8Array(0);
+      }
+    }
+    throw new Error("The mouse kept answering an earlier command — replug it and try again.");
+  }
+
+  /**
+   * Reads up to the response budget for one send. Returns null when the reply
+   * was corrupt, belonged to an earlier exchange, or the budget ran out on busy
+   * statuses — all cases where the caller should send again rather than fail.
+   */
+  private async awaitReply(command: RazerCommand): Promise<Uint8Array | null> {
+    for (let attempt = 0; attempt < RESPONSE_ATTEMPTS; attempt += 1) {
+      await this.delay(RESPONSE_DELAY_MS);
+      const reply = this.copyDataView(await this.device.receiveFeatureReport(RAZER_REPORT_ID));
+      try {
+        const args = decodeRazerResponse(reply, command);
+        if (this.isMappingRead(command) && command.args?.some((byte, i) => args[i] !== byte)) return null;
+        return args;
+      } catch (error) {
+        if (!(error instanceof RazerProtocolError)) throw error;
+        if (error.status === RAZER_STATUS.busy) continue;
+        // A bad checksum or length carries no status, so it is transport
+        // corruption rather than an answer the mouse decided on.
+        if (error.status === null) return null;
+        // Repeating a getter is free. A setter is not: re-sending it could
+        // apply the write twice, so it keeps reading for its own ack instead.
+        if (error.stale) {
+          if (isRazerGetter(command)) return null;
+          continue;
+        }
+        throw error;
+      }
+    }
+    return null;
+  }
+
+  private isMappingRead(command: RazerCommand): boolean {
+    return command.commandClass === RAZER_READ.buttonMapping.commandClass && command.commandId === RAZER_READ.buttonMapping.commandId;
+  }
+
+  private copyDataView(view: DataView): Uint8Array {
+    return new Uint8Array(view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength));
+  }
+
+  private delay(milliseconds: number): Promise<void> {
+    return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+  }
+}
