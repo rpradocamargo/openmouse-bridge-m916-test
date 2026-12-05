@@ -12,6 +12,11 @@ const OFFICIAL_ORIGINS: &[&str] = &[
     "https://dev.openmouse.app",
     "https://openmouse.app",
     "https://www.openmouse.app",
+    // Redragon King M916 Pro 4K test panel (fork): the Bridge tray button
+    // opens this panel instead of control.openmouse.app, so it must be a
+    // trusted origin too. `normalized()` re-adds every entry here on load,
+    // so existing installs pick it up without a config edit.
+    "https://rpradocamargo.github.io",
 ];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -734,6 +739,13 @@ mod tests {
                 .allowed_origins
                 .iter()
                 .any(|origin| origin == "https://control.openmouse.app")
+        );
+        // M916 test panel origin is trusted the same way (see OFFICIAL_ORIGINS).
+        assert!(
+            config
+                .allowed_origins
+                .iter()
+                .any(|origin| origin == "https://rpradocamargo.github.io")
         );
     }
 

@@ -29,7 +29,10 @@ use crate::runtime::{
     BridgeCommand, UpdateEvent, WINDOW_WIDTH, notify_natively, open_logs, service_label,
 };
 
-const OPENMOUSE_URL: &str = "https://control.openmouse.app/?from=bridge";
+// Redragon King M916 Pro 4K test panel (fork): the tray "Open OpenMouse"
+// button opens the forked panel, not the official site, because only the
+// forked panel knows this mouse (King name, artwork, M916 driver).
+const OPENMOUSE_URL: &str = "https://rpradocamargo.github.io/openmouse-m916-test/?from=bridge";
 
 const SITE_CONNECT_GRACE: Duration = Duration::from_secs(20);
 
