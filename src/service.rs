@@ -2131,7 +2131,7 @@ async fn poll_devices(service: &BridgeService, recorded: &mut usize, failed: &mu
                 break;
             }
             BatteryRead::Read(Some(status)) => {
-                record_reading(service, &device_id, &device_name, &discovered, status, recorded)
+                record_reading(&service, &device_id, &device_name, &discovered, status, recorded)
                     .await;
             }
             BatteryRead::Read(None) => {
