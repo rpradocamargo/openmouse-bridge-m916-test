@@ -1,0 +1,46 @@
+name: Windows M916 Bridge
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare source
+        shell: pwsh
+        run: |
+          if (Test-Path src) { Remove-Item -Recurse -Force src }
+          if (Test-Path Cargo.toml) { Remove-Item -Force Cargo.toml }
+          if (Test-Path Cargo.lock) { Remove-Item -Force Cargo.lock }
+          git checkout HEAD -- src Cargo.toml Cargo.lock
+          Get-ChildItem -Recurse src | Select-Object FullName
+
+      - name: Build release
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Stage artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force staging
+          Copy-Item target\release\openmouse-bridge.exe staging\
+          Copy-Item target\release\openmouse-bridge.pdb staging\ -ErrorAction SilentlyContinue
+          Copy-Item Cargo.toml staging\
+          Copy-Item Cargo.lock staging\ -ErrorAction SilentlyContinue
+          Get-ChildItem staging
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-windows-m916
+          path: staging
